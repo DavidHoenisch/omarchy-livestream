@@ -28,8 +28,12 @@ KEYS="$KEYS_DIR/keys.json"
 # Overridable so tests never touch a real stream.
 STATE="${LIVESTREAM_STATE_DIR:-${XDG_RUNTIME_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}}/omarchy-livestream-$UID}"
 PID_FILE="$STATE/pid"
+RELAY_PID_FILE="$STATE/relay-pid"
 INFO_FILE="$STATE/info"
 LOG_FILE="$STATE/log"
+STREAM_FIFO="$STATE/stream.fifo"
+PUBLISH_URL_FILE="$STATE/publish.url"
+RELAY_BIN="$(CDPATH= cd -- "$(dirname "$0")" && pwd)/rtmp-relay"
 CAM_PID_FILE="$STATE/webcam-pid"
 MIX="${LIVESTREAM_MIX:-omarchy_livestream}"
 [[ $MIX =~ ^[a-z0-9_]{1,40}$ ]] || { echo "Invalid LIVESTREAM_MIX" >&2; exit 1; }
@@ -134,6 +138,40 @@ start_webcam() {
   done
   omarchy-capture-webcam-resize "$size" 2>/dev/null
   sleep 0.4
+}
+
+# Push FLV from the private fifo to the destination RTMP(S) URL. rtmp-relay reads the
+# URL from publish.url (mode 600); its argv never includes the stream key.
+start_relay() {
+  local url=$1 key=$2
+  [[ -x $RELAY_BIN ]] || die "rtmp-relay is missing; rebuild the plugin (see README)"
+  stop_relay
+  rm -f "$STREAM_FIFO" "$PUBLISH_URL_FILE"
+  mkfifo "$STREAM_FIFO"
+  chmod 600 "$STREAM_FIFO"
+  {
+    umask 077
+    printf '%s\n' "${url%/}/${key}"
+  } >"$PUBLISH_URL_FILE"
+  chmod 600 "$PUBLISH_URL_FILE"
+  setsid "$RELAY_BIN" "$PUBLISH_URL_FILE" "$STREAM_FIFO" </dev/null >>"$LOG_FILE" 2>&1 &
+  printf '%s' "$!" >"$RELAY_PID_FILE"
+}
+
+stop_relay() {
+  [[ -f $RELAY_PID_FILE ]] || { rm -f "$STREAM_FIFO" "$PUBLISH_URL_FILE"; return 0; }
+  local pid
+  pid=$(<"$RELAY_PID_FILE")
+  if [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null
+    local i
+    for i in $(seq 1 30); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null
+  fi
+  rm -f "$RELAY_PID_FILE" "$STREAM_FIFO" "$PUBLISH_URL_FILE"
 }
 
 stop_webcam() {
@@ -269,6 +307,7 @@ cmd_status() {
   elif [[ -f $INFO_FILE ]]; then
     printf 'ended\t%s\n' "$(last_error)"
     stop_webcam
+    stop_relay
     mix_down
     rm -f "$INFO_FILE" "$PID_FILE"
   else
@@ -300,7 +339,7 @@ cmd_start() {
   chmod 600 "$LOG_FILE"
 
   # Any failure from here on tears down what was set up.
-  trap 'stop_webcam; mix_down' EXIT
+  trap 'stop_webcam; stop_relay; mix_down' EXIT
   mix_up
   [[ $desktop == on ]] && desktop_on
   [[ $mic != off ]] && mic_on "$mic"
@@ -308,12 +347,14 @@ cmd_start() {
   # Open the camera first so the stream doesn't show it sliding into place.
   [[ $webcam != none ]] && start_webcam "$webcam" "$size" "$monitor"
 
+  start_relay "$url" "$key"
+
   setsid gpu-screen-recorder \
     -w "$monitor" -c flv -k h264 -f "$fps" -fm cfr \
     -bm cbr -q "$kbps" -keyint 2 \
     -a "$MIX.monitor" -ac aac -ab 160 \
     -fallback-cpu-encoding yes \
-    -o "${url%/}/$key" \
+    -o "$STREAM_FIFO" \
     </dev/null >>"$LOG_FILE" 2>&1 &
   local pid=$!
   printf '%s' "$pid" >"$PID_FILE"
@@ -328,6 +369,7 @@ cmd_start() {
       reason=$(last_error)
       rm -f "$INFO_FILE" "$PID_FILE"
       stop_webcam
+      stop_relay
       mix_down
       die "Stream failed to start${reason:+: $reason}"
     fi
@@ -337,7 +379,7 @@ cmd_start() {
 
 cmd_stop() {
   local pid
-  pid=$(running_pid) || { rm -f "$INFO_FILE" "$PID_FILE"; stop_webcam; mix_down; return 0; }
+  pid=$(running_pid) || { rm -f "$INFO_FILE" "$PID_FILE"; stop_webcam; stop_relay; mix_down; return 0; }
   kill -INT "$pid" 2>/dev/null
   local i
   for i in $(seq 1 50); do
@@ -346,6 +388,7 @@ cmd_stop() {
   done
   kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null
   stop_webcam
+  stop_relay
   mix_down
   rm -f "$INFO_FILE" "$PID_FILE"
 }
