@@ -72,7 +72,7 @@ Widget settings (Omarchy bar settings, or `shell.json`):
 
 `bin/livestream` is a small Bash helper. The panel only calls this helper; it doesn't run anything else.
 
-- **Video:** `gpu-screen-recorder` captures the monitor and pushes H.264 + AAC in FLV over RTMP, with a 2-second keyframe interval.
+- **Video:** `gpu-screen-recorder` captures the monitor and writes H.264 + AAC in FLV to a private fifo; `rtmp-relay` reads that fifo and publishes to RTMP(S). The full publish URL (including the stream key) lives only in a mode-`600` file under your runtime state directory; `rtmp-relay` loads it from there so the key never appears in any process command line.
 - **Audio:** the helper creates a private PulseAudio/PipeWire null sink, `omarchy_livestream`. Desktop audio (the default output's monitor) and the chosen mic each feed it through their own loopback, and the stream records that sink. This is how audio can change mid-stream. Your default output device is left alone.
 - **Webcam:** the same `mpv` `WebcamOverlay` window and Hyprland rules that `omarchy capture screenrecording` uses.
 - **Cleanup:** state lives in `$XDG_RUNTIME_DIR/omarchy-livestream-$UID`. Ending the stream unloads the audio modules and closes the webcam.
@@ -82,6 +82,7 @@ Widget settings (Omarchy bar settings, or `shell.json`):
 All of these ship with Omarchy:
 
 - `gpu-screen-recorder`
+- `rtmp-relay` (bundled helper built from `bin/rtmp-relay.c` against system libav; on Arch, `libavformat` from the `ffmpeg` package is enough)
 - `pactl` (PipeWire's PulseAudio compatibility layer)
 - `jq`
 - `mpv`
@@ -92,8 +93,16 @@ All of these ship with Omarchy:
 
 ## Security notes
 
-- Stream keys are stored only in `~/.config/omarchy/livestream/keys.json`, mode `600`. Error messages shown in the panel have URLs removed.
-- `gpu-screen-recorder` receives the stream URL, including the key, as a command-line argument, so other local users on a shared machine could see it in the process list.
+- Stream keys are stored only in `~/.config/omarchy/livestream/keys.json`, mode `600`. While live, the publish URL is copied into a mode-`600` file under `$XDG_RUNTIME_DIR/omarchy-livestream-$UID`; neither file is world-readable.
+- `gpu-screen-recorder` writes FLV to a private fifo and does not receive the stream key. `rtmp-relay` reads the publish URL from that private file, so the key is not exposed in `/proc/*/cmdline`. Error messages shown in the panel still have URLs stripped.
+
+### Build `rtmp-relay`
+
+On a fresh checkout, build the relay once before going live (`libavformat` dev headers from your distro’s `ffmpeg` package):
+
+```bash
+./bin/build-rtmp-relay.sh
+```
 - Plugins run unsandboxed inside the Omarchy shell. The plugin makes no network requests of its own; only the stream goes out.
 
 ## Remove
